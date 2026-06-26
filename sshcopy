@@ -1,0 +1,920 @@
+#!/usr/bin/env python3
+"""sshcopy - copy folders to a remote machine over ssh, scp-style, but skipping
+everything in .gitignore, with an optional TUI to review and skip large
+subfolders/files before sending.
+
+Usage mirrors scp:
+    sshcopy [options] SRC [SRC ...] [user@]HOST:DEST
+    sshcopy [options] SRC [SRC ...] LOCAL_DEST        # colon-less dest = local copy
+
+Transport: the selected files are streamed as a tar archive into
+`ssh HOST 'tar -x -C DEST'`.  Only `tar` is required on the remote (no rsync or
+scp needed there).  Because the archive is built here from an explicit file
+list, what the TUI shows is exactly what gets sent.
+
+.gitignore: when a source lives inside a git work tree, the file list comes from
+`git ls-files --cached --others --exclude-standard`, so ignore behaviour is
+identical to git's (including .git/info/exclude and the global ignore file).
+Outside a repo, a built-in matcher reads .gitignore files directly.
+
+Pure standard library (argparse, curses, tarfile, subprocess) - nothing to pip
+install, so it drops straight onto your PATH.
+"""
+
+import argparse
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+
+# --------------------------------------------------------------------------- #
+#  Small helpers
+# --------------------------------------------------------------------------- #
+
+_UNITS = ("B", "KB", "MB", "GB", "TB", "PB")
+
+
+def human(nbytes):
+    """Render a byte count like '3.4 MB'."""
+    size = float(nbytes)
+    for unit in _UNITS:
+        if size < 1024.0 or unit == _UNITS[-1]:
+            if unit == "B":
+                return "%d B" % int(size)
+            return "%.1f %s" % (size, unit)
+        size /= 1024.0
+
+
+def eprint(*args, **kwargs):
+    kwargs.setdefault("file", sys.stderr)
+    print(*args, **kwargs)
+
+
+# --------------------------------------------------------------------------- #
+#  .gitignore fallback matcher  (used only when a source is not in a git repo)
+# --------------------------------------------------------------------------- #
+
+
+def _compile_gitignore_pattern(pattern):
+    """Translate one gitignore pattern body into an anchored regex string.
+
+    `pattern` has already had a leading '!' and trailing '/' stripped by the
+    caller.  Returns a regex (without trailing '$') that matches a posix path
+    relative to the directory the pattern is rooted in.
+    """
+    anchored = pattern.startswith("/")
+    if anchored:
+        pattern = pattern[1:]
+    has_slash = "/" in pattern.rstrip("/")
+
+    out = []
+    i, n = 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == "*":
+            if pattern[i : i + 2] == "**":
+                j = i
+                while j < n and pattern[j] == "*":
+                    j += 1
+                if pattern[i : i + 3] == "**/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                    continue
+                out.append(".*")
+                i = j
+                continue
+            out.append("[^/]*")
+            i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "/":
+            out.append("/")
+            i += 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    core = "".join(out)
+    if anchored or has_slash:
+        return "^" + core
+    return "^(?:.*/)?" + core
+
+
+class GitIgnore:
+    """A set of gitignore rules rooted at a base directory (relative to source)."""
+
+    def __init__(self, base_rel, lines):
+        self.base_rel = base_rel  # posix, "" for the source root
+        self.rules = []  # (compiled_regex, negated, dir_only)
+        for raw in lines:
+            line = raw.rstrip("\n")
+            # Trailing spaces are insignificant unless escaped with a backslash.
+            if not line.endswith("\\ "):
+                line = line.rstrip()
+            if not line or line.startswith("#"):
+                continue
+            negated = line.startswith("!")
+            if negated:
+                line = line[1:]
+            dir_only = line.endswith("/")
+            if dir_only:
+                line = line[:-1]
+            if not line:
+                continue
+            try:
+                rx = re.compile(_compile_gitignore_pattern(line) + r"(?:$|/)")
+            except re.error:
+                continue
+            self.rules.append((rx, negated, dir_only))
+
+    def decision(self, rel, is_dir):
+        """Return True (ignore), False (re-included), or None (no rule matched)."""
+        verdict = None
+        for rx, negated, dir_only in self.rules:
+            if dir_only and not is_dir:
+                continue
+            if rx.match(rel):
+                verdict = not negated
+        return verdict
+
+
+def _walk_files(src):
+    """Yield posix paths (relative to `src`) honouring nested .gitignore files.
+
+    Best-effort fallback for sources that are not inside a git work tree.
+    Always skips the .git directory.
+    """
+    specs = []  # active GitIgnore objects, outermost first
+
+    def ignored(rel, is_dir):
+        verdict = None
+        for spec in specs:
+            base = spec.base_rel
+            if base:
+                if rel == base or rel.startswith(base + "/"):
+                    sub = rel[len(base) + 1 :]
+                else:
+                    continue
+            else:
+                sub = rel
+            if not sub:
+                continue
+            d = spec.decision(sub, is_dir)
+            if d is not None:
+                verdict = d
+        return verdict is True
+
+    for dirpath, dirnames, filenames in os.walk(src):
+        rel_dir = os.path.relpath(dirpath, src)
+        rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
+
+        gi = os.path.join(dirpath, ".gitignore")
+        if os.path.isfile(gi):
+            try:
+                with open(gi, "r", encoding="utf-8", errors="replace") as fh:
+                    specs.append(GitIgnore(rel_dir, fh.readlines()))
+            except OSError:
+                pass
+
+        kept_dirs = []
+        for d in dirnames:
+            if d == ".git":
+                continue
+            rel = (rel_dir + "/" + d) if rel_dir else d
+            if not ignored(rel, True):
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for f in filenames:
+            rel = (rel_dir + "/" + f) if rel_dir else f
+            if not ignored(rel, False):
+                yield rel
+
+
+def _git_files(src):
+    """Return posix file paths relative to `src` via git, or None if not a repo."""
+    try:
+        inside = subprocess.run(
+            ["git", "-C", src, "rev-parse", "--is-inside-work-tree"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except (FileNotFoundError, OSError):
+        return None
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        return None
+
+    prefix = subprocess.run(
+        ["git", "-C", src, "rev-parse", "--show-prefix"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).stdout.strip()
+
+    listed = subprocess.run(
+        ["git", "-C", src, "ls-files", "-z",
+         "--cached", "--others", "--exclude-standard", "--", "."],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if listed.returncode != 0:
+        return None
+
+    paths = [p for p in listed.stdout.split("\0") if p]
+    # git output is relative to the repo root when a prefix is present; strip it
+    # so paths are relative to `src`.  Guard in case a git build emits
+    # cwd-relative paths instead.
+    if prefix and paths and all(p.startswith(prefix) for p in paths):
+        paths = [p[len(prefix):] for p in paths]
+    return paths
+
+
+def enumerate_files(src, use_gitignore=True):
+    """Return a sorted list of posix file paths relative to directory `src`."""
+    paths = None
+    if use_gitignore:
+        paths = _git_files(src)
+    if paths is None:
+        if use_gitignore:
+            paths = list(_walk_files(src))
+        else:
+            paths = []
+            for dirpath, dirnames, filenames in os.walk(src):
+                if ".git" in dirnames:
+                    dirnames.remove(".git")
+                for f in filenames:
+                    rel = os.path.relpath(os.path.join(dirpath, f), src)
+                    paths.append(rel.replace(os.sep, "/"))
+    return sorted(set(paths))
+
+
+def apply_excludes(paths, patterns):
+    """Drop paths matching any of the extra --exclude patterns."""
+    if not patterns:
+        return paths
+    spec = GitIgnore("", patterns)
+    return [p for p in paths if spec.decision(p, False) is not True]
+
+
+# --------------------------------------------------------------------------- #
+#  Tree model
+# --------------------------------------------------------------------------- #
+
+
+class Node:
+    __slots__ = (
+        "name", "is_dir", "children", "_kids", "parent",
+        "abs_path", "arcname", "is_link", "size",
+        "selected", "expanded",
+        "nleaves", "nbytes", "sel_leaves", "sel_bytes",
+    )
+
+    def __init__(self, name, is_dir, parent):
+        self.name = name
+        self.is_dir = is_dir
+        self.parent = parent
+        self.children = []
+        self._kids = {} if is_dir else None
+        self.abs_path = None
+        self.arcname = None
+        self.is_link = False
+        self.size = 0
+        self.selected = True
+        self.expanded = False
+        self.nleaves = 0
+        self.nbytes = 0
+        self.sel_leaves = 0
+        self.sel_bytes = 0
+
+
+def build_tree(leaves):
+    """Build a tree from leaves: list of dicts {abs_path, arcname, size, is_link}."""
+    root = Node("", True, None)
+    for leaf in leaves:
+        parts = leaf["arcname"].split("/")
+        cur = root
+        for part in parts[:-1]:
+            child = cur._kids.get(part)
+            if child is None:
+                child = Node(part, True, cur)
+                cur._kids[part] = child
+                cur.children.append(child)
+            cur = child
+        name = parts[-1]
+        node = Node(name, False, cur)
+        node.abs_path = leaf["abs_path"]
+        node.arcname = leaf["arcname"]
+        node.size = leaf["size"]
+        node.is_link = leaf["is_link"]
+        cur._kids[name] = node
+        cur.children.append(node)
+
+    _aggregate(root)
+    _sort(root)
+    for c in root.children:  # show each source expanded by default
+        c.expanded = True
+    return root
+
+
+def _aggregate(node):
+    if not node.is_dir:
+        node.nleaves = 1
+        node.nbytes = node.size
+        return
+    node._kids = None  # done building
+    total_leaves = total_bytes = 0
+    for c in node.children:
+        _aggregate(c)
+        total_leaves += c.nleaves
+        total_bytes += c.nbytes
+    node.nleaves = total_leaves
+    node.nbytes = total_bytes
+
+
+def _sort(node):
+    if not node.is_dir:
+        return
+    node.children.sort(key=lambda c: (-c.nbytes, c.name.lower()))
+    for c in node.children:
+        _sort(c)
+
+
+def recompute_selection(node):
+    if not node.is_dir:
+        node.sel_leaves = 1 if node.selected else 0
+        node.sel_bytes = node.size if node.selected else 0
+        return node.sel_leaves, node.sel_bytes
+    sl = sb = 0
+    for c in node.children:
+        cl, cb = recompute_selection(c)
+        sl += cl
+        sb += cb
+    node.sel_leaves = sl
+    node.sel_bytes = sb
+    return sl, sb
+
+
+def set_selected(node, value):
+    if not node.is_dir:
+        node.selected = value
+        return
+    for c in node.children:
+        set_selected(c, value)
+
+
+def node_state(node):
+    if not node.is_dir:
+        return "all" if node.selected else "none"
+    if node.sel_leaves == 0:
+        return "none"
+    if node.sel_leaves == node.nleaves:
+        return "all"
+    return "partial"
+
+
+def collect_selected(root):
+    """Return the list of selected leaf dicts for transfer."""
+    out = []
+
+    def rec(n):
+        if not n.is_dir:
+            if n.selected:
+                out.append(n)
+        else:
+            for c in n.children:
+                rec(c)
+
+    rec(root)
+    out.sort(key=lambda n: n.arcname)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+#  TUI  (curses)
+# --------------------------------------------------------------------------- #
+
+
+def run_tui(root, header_lines):
+    """Interactive review.  Returns True to proceed, False to cancel."""
+    import curses
+
+    state = {"cancel": False}
+
+    def _main(stdscr):
+        curses.curs_set(0)
+        try:
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_CYAN, -1)
+            curses.init_pair(2, curses.COLOR_GREEN, -1)
+            curses.init_pair(3, curses.COLOR_YELLOW, -1)
+            has_color = True
+        except curses.error:
+            has_color = False
+
+        def attr(pair, extra=0):
+            return (curses.color_pair(pair) | extra) if has_color else extra
+
+        cursor = 0
+        top = 0
+        visible = _build_visible(root)
+
+        while True:
+            recompute_selection(root)
+            h, w = stdscr.getmaxyx()
+            stdscr.erase()
+
+            hdr = len(header_lines) + 1
+            for i, line in enumerate(header_lines):
+                stdscr.addnstr(i, 0, line, w - 1, attr(1, curses.A_BOLD))
+            sel = "selected: %s files, %s   of   %s files, %s" % (
+                root.sel_leaves, human(root.sel_bytes), root.nleaves, human(root.nbytes),
+            )
+            stdscr.addnstr(len(header_lines), 0, sel, w - 1, attr(3, curses.A_BOLD))
+
+            footer = ("up/down move  space skip/keep  ->/<- expand/collapse  "
+                      "a all  n none  enter copy  q cancel")
+            body_h = max(1, h - hdr - 1)
+
+            if cursor < top:
+                top = cursor
+            elif cursor >= top + body_h:
+                top = cursor - body_h + 1
+
+            for row in range(body_h):
+                idx = top + row
+                if idx >= len(visible):
+                    break
+                node, depth = visible[idx]
+                _draw_row(stdscr, hdr + row, w, node, depth,
+                          idx == cursor, attr)
+
+            stdscr.addnstr(h - 1, 0, footer.ljust(w - 1)[: w - 1], w - 1,
+                           attr(0, curses.A_REVERSE))
+            stdscr.refresh()
+
+            key = stdscr.getch()
+            if key in (ord("q"), 27):  # q / ESC
+                state["cancel"] = True
+                return
+            elif key in (curses.KEY_ENTER, 10, 13):
+                return
+            elif key in (curses.KEY_DOWN, ord("j")):
+                cursor = min(cursor + 1, len(visible) - 1)
+            elif key in (curses.KEY_UP, ord("k")):
+                cursor = max(cursor - 1, 0)
+            elif key == curses.KEY_NPAGE:
+                cursor = min(cursor + body_h, len(visible) - 1)
+            elif key == curses.KEY_PPAGE:
+                cursor = max(cursor - body_h, 0)
+            elif key == ord("g"):
+                cursor = 0
+            elif key == ord("G"):
+                cursor = len(visible) - 1
+            elif key in (curses.KEY_RIGHT, ord("l")):
+                node = visible[cursor][0]
+                if node.is_dir and not node.expanded and node.children:
+                    node.expanded = True
+                    visible = _build_visible(root)
+            elif key in (curses.KEY_LEFT, ord("h")):
+                node = visible[cursor][0]
+                if node.is_dir and node.expanded:
+                    node.expanded = False
+                    visible = _build_visible(root)
+                elif node.parent is not None and node.parent is not root:
+                    parent = node.parent
+                    for i, (n, _) in enumerate(visible):
+                        if n is parent:
+                            cursor = i
+                            break
+            elif key == ord(" "):
+                node = visible[cursor][0]
+                want = node_state(node) != "all"
+                set_selected(node, want)
+            elif key == ord("a"):
+                set_selected(root, True)
+            elif key == ord("n"):
+                set_selected(root, False)
+
+    curses.wrapper(_main)
+    return not state["cancel"]
+
+
+def _build_visible(root):
+    out = []
+
+    def rec(node, depth):
+        for c in node.children:
+            out.append((c, depth))
+            if c.is_dir and c.expanded:
+                rec(c, depth + 1)
+
+    rec(root, 0)
+    return out
+
+
+def _draw_row(stdscr, y, w, node, depth, is_cursor, attr):
+    import curses
+
+    box = {"all": "[x]", "none": "[ ]", "partial": "[~]"}[node_state(node)]
+    if node.is_dir:
+        twirl = "v" if node.expanded else ">"
+    else:
+        twirl = " "
+    name = node.name + ("/" if node.is_dir else "")
+    indent = "  " * depth
+
+    right = "%6s  %s" % (node.nleaves, human(node.nbytes))
+    left = "%s %s %s %s" % (indent, box, twirl, name)
+
+    pad = w - 1 - len(right) - 1
+    if pad < 1:
+        pad = 1
+    line = left[:pad].ljust(pad) + " " + right
+    line = line[: w - 1]
+
+    base = 0
+    if is_cursor:
+        base |= curses.A_REVERSE
+    if node_state(node) == "none":
+        base |= curses.A_DIM
+    pair = 2 if (node.is_dir and node_state(node) != "none") else 0
+    stdscr.addnstr(y, 0, line, w - 1, attr(pair, base))
+
+
+# --------------------------------------------------------------------------- #
+#  Transfer
+# --------------------------------------------------------------------------- #
+
+
+def _remote_quote(dest):
+    """Quote a remote destination while keeping a leading ~ expandable."""
+    if dest in ("", "."):
+        return "."
+    if dest == "~":
+        return "~"
+    if dest.startswith("~/"):
+        return "~/" + shlex.quote(dest[2:])
+    return shlex.quote(dest)
+
+
+def build_remote_command(dest, compress):
+    z = "z" if compress else ""
+    q = _remote_quote(dest)
+    # Preflight: make sure the destination exists and is writable *before*
+    # streaming, so an unwritable/missing dest fails fast with one clear line
+    # instead of a flood of per-file "tar: Cannot mkdir" errors.
+    return (
+        'd=%s; mkdir -p -- "$d" 2>/dev/null; '
+        'if [ ! -d "$d" ] || [ ! -w "$d" ]; then '
+        'echo "sshcopy: remote destination is missing or not writable: $d" 1>&2; '
+        'exit 3; fi; '
+        'exec tar -x%spf - -C "$d"'
+    ) % (q, z)
+
+
+class TransferError(Exception):
+    pass
+
+
+def build_transfer_argv(target, ssh_opts, dest, compress):
+    """Return the argv that receives the tar stream on stdin."""
+    if target["remote"]:
+        remote_cmd = build_remote_command(dest, compress)
+        return ["ssh"] + ssh_opts + [target["host"], remote_cmd]
+    # local copy
+    local_dest = os.path.expanduser(dest) if dest else "."
+    try:
+        os.makedirs(local_dest, exist_ok=True)
+    except OSError as exc:
+        raise TransferError("cannot create local destination %s: %s"
+                            % (local_dest, exc.strerror or exc))
+    if not os.access(local_dest, os.W_OK):
+        raise TransferError("local destination is not writable: %s" % local_dest)
+    z = "z" if compress else ""
+    return ["tar", "-x%spf" % z, "-", "-C", local_dest]
+
+
+def stream_tar(leaves, fileobj, compress, progress=None):
+    """Write the selected leaves as a tar stream to `fileobj`."""
+    mode = "w|gz" if compress else "w|"
+    tf = tarfile.open(fileobj=fileobj, mode=mode, format=tarfile.GNU_FORMAT)
+    sent_bytes = sent_files = 0
+    try:
+        for node in leaves:
+            try:
+                ti = tf.gettarinfo(name=node.abs_path, arcname=node.arcname)
+            except OSError as exc:
+                eprint("sshcopy: skipping %s: %s" % (node.arcname, exc))
+                continue
+            if ti is None:
+                continue
+            if ti.isreg():
+                with open(node.abs_path, "rb") as fh:
+                    tf.addfile(ti, fh)
+            else:
+                tf.addfile(ti)
+            sent_bytes += node.size
+            sent_files += 1
+            if progress:
+                progress(sent_files, sent_bytes)
+    finally:
+        tf.close()
+    return sent_files, sent_bytes
+
+
+def _progress_printer(total_files, total_bytes):
+    width = 28
+
+    def cb(files, done):
+        frac = (done / total_bytes) if total_bytes else 1.0
+        frac = min(1.0, frac)
+        filled = int(width * frac)
+        bar = "#" * filled + "-" * (width - filled)
+        sys.stderr.write(
+            "\r[%s] %3d%%  %d/%d files  %s / %s"
+            % (bar, int(frac * 100), files, total_files,
+               human(done), human(total_bytes))
+        )
+        sys.stderr.flush()
+
+    return cb
+
+
+def do_transfer(leaves, target, ssh_opts, dest, compress, quiet):
+    try:
+        argv = build_transfer_argv(target, ssh_opts, dest, compress)
+    except TransferError as exc:
+        eprint("sshcopy: %s" % exc)
+        return 1
+
+    total_bytes = sum(n.size for n in leaves)
+    total_files = len(leaves)
+    show = (not quiet) and sys.stderr.isatty()
+    progress = _progress_printer(total_files, total_bytes) if show else None
+
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE)
+    broke = False
+    try:
+        stream_tar(leaves, proc.stdin, compress, progress)
+    except (BrokenPipeError, OSError):
+        # the receiver exited early (e.g. failed the writability preflight)
+        broke = True
+    finally:
+        try:
+            proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+
+    rc = proc.wait()
+    if show:
+        sys.stderr.write("\n")
+    if rc != 0:
+        eprint("sshcopy: transfer aborted (exit status %d)." % rc)
+        if broke or rc == 3:
+            eprint("        the destination is missing or not writable — "
+                   "pick a path you can write to (e.g. your home dir).")
+    return rc
+
+
+# --------------------------------------------------------------------------- #
+#  Target / argument parsing
+# --------------------------------------------------------------------------- #
+
+
+def parse_target(target):
+    """Split an scp-style target into {remote, host, dest}.
+
+    A colon makes it remote only when the part before the first colon has no
+    slash (matching scp's own rule), so './a:b' stays a local path.
+    """
+    idx = target.find(":")
+    if idx != -1 and "/" not in target[:idx]:
+        return {"remote": True, "host": target[:idx], "dest": target[idx + 1 :]}
+    return {"remote": False, "host": None, "dest": target}
+
+
+def build_ssh_opts(args):
+    """Translate the scp-style flags into ssh options."""
+    opts = []
+    if args.P:
+        opts += ["-p", args.P]          # scp -P  ->  ssh -p
+    if args.i:
+        opts += ["-i", args.i]
+    if args.F:
+        opts += ["-F", args.F]
+    if args.J:
+        opts += ["-J", args.J]
+    for o in args.o or []:
+        opts += ["-o", o]
+    if args.v:
+        opts += ["-v"]
+    if args.q:
+        opts += ["-q"]
+    return opts
+
+
+def make_parser():
+    p = argparse.ArgumentParser(
+        prog="sshcopy",
+        usage="sshcopy [options] SRC [SRC ...] [user@]HOST:DEST",
+        description="Copy folders over ssh in scp format, skipping .gitignore'd "
+                    "files, with an optional TUI to skip large subfolders.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="A colon-less destination is treated as a local path (a local "
+               "copy that still honours .gitignore).",
+    )
+    # scp-compatible flags
+    p.add_argument("-r", action="store_true",
+                   help="recurse into directories (always on; accepted for scp parity)")
+    p.add_argument("-P", metavar="port", help="remote port (scp -P -> ssh -p)")
+    p.add_argument("-i", metavar="identity", help="ssh identity (private key) file")
+    p.add_argument("-o", metavar="ssh_option", action="append",
+                   help="ssh -o option (repeatable)")
+    p.add_argument("-F", metavar="ssh_config", help="ssh config file")
+    p.add_argument("-J", metavar="destination", help="ssh ProxyJump host")
+    p.add_argument("-C", action="store_true", help="compress the transfer (gzip)")
+    p.add_argument("-p", action="store_true",
+                   help="preserve perms/timestamps (default for tar)")
+    p.add_argument("-q", action="store_true", help="quiet: no progress output")
+    p.add_argument("-v", action="store_true", help="verbose ssh")
+    p.add_argument("-l", metavar="limit", help="bandwidth limit (accepted; not enforced)")
+    # sshcopy extras
+    p.add_argument("-t", "--tui", action="store_true",
+                   help="review files in a TUI and skip subfolders before copying")
+    p.add_argument("--dry-run", action="store_true",
+                   help="show what would be sent, then exit")
+    p.add_argument("--list", action="store_true",
+                   help="with --dry-run, also print every file path")
+    p.add_argument("--git", action="store_true",
+                   help="also copy the .git directory (sync full repo history)")
+    p.add_argument("--no-gitignore", action="store_true",
+                   help="copy every file (do not consult .gitignore)")
+    p.add_argument("--exclude", metavar="PATTERN", action="append",
+                   help="extra gitignore-style pattern to skip (repeatable)")
+    p.add_argument("paths", nargs="+", metavar="SRC ... DEST",
+                   help="one or more sources followed by the destination")
+    return p
+
+
+# --------------------------------------------------------------------------- #
+#  Source collection
+# --------------------------------------------------------------------------- #
+
+
+def _leaf(full, arcname):
+    st = os.lstat(full)
+    return {"abs_path": full, "arcname": arcname,
+            "size": st.st_size, "is_link": os.path.islink(full)}
+
+
+def _git_dir_leaves(ap, arc_root):
+    """Leaves for the .git directory under `ap` (for --git). Yields nothing if
+    there is no .git there."""
+    git_path = os.path.join(ap, ".git")
+    if os.path.islink(git_path) or (os.path.isfile(git_path)):
+        # submodule / linked worktree: .git is a pointer file, copy it as-is
+        yield _leaf(git_path, arc_root + "/.git")
+        return
+    if not os.path.isdir(git_path):
+        return
+    for dirpath, _dirnames, filenames in os.walk(git_path):
+        for f in filenames:
+            full = os.path.join(dirpath, f)
+            if not os.path.lexists(full):
+                continue
+            rel = os.path.relpath(full, ap).replace(os.sep, "/")
+            yield _leaf(full, arc_root + "/" + rel)
+
+
+def collect_leaves(sources, use_gitignore, excludes, include_git=False):
+    """Turn source paths into a flat list of leaf dicts with arcnames."""
+    leaves = []
+    for src in sources:
+        ap = os.path.abspath(src)
+        if not os.path.lexists(ap):
+            raise FileNotFoundError(src)
+
+        if os.path.isdir(ap) and not os.path.islink(ap):
+            arc_root = os.path.basename(ap.rstrip("/")) or ap.strip("/")
+            rels = enumerate_files(ap, use_gitignore=use_gitignore)
+            rels = apply_excludes(rels, excludes)
+            for rel in rels:
+                full = os.path.join(ap, rel)
+                if os.path.lexists(full):
+                    leaves.append(_leaf(full, arc_root + "/" + rel))
+            if include_git:
+                leaves.extend(_git_dir_leaves(ap, arc_root))
+        else:
+            # a single file (or a symlink) -> copy it directly into DEST
+            leaves.append(_leaf(ap, os.path.basename(ap.rstrip("/"))))
+
+    # de-duplicate by arcname (keep first), so overlapping sources / the --git
+    # pass never double-count a path.
+    seen, deduped = set(), []
+    for leaf in leaves:
+        if leaf["arcname"] in seen:
+            continue
+        seen.add(leaf["arcname"])
+        deduped.append(leaf)
+    return deduped
+
+
+# --------------------------------------------------------------------------- #
+#  main
+# --------------------------------------------------------------------------- #
+
+
+def main(argv=None):
+    args = make_parser().parse_args(argv)
+
+    if len(args.paths) < 2:
+        eprint("sshcopy: need at least one SRC and a DEST")
+        eprint("usage: sshcopy [options] SRC [SRC ...] [user@]HOST:DEST")
+        return 2
+
+    *sources, raw_target = args.paths
+    target = parse_target(raw_target)
+
+    if args.l:
+        eprint("sshcopy: note: -l bandwidth limit is accepted but not enforced")
+
+    try:
+        leaves = collect_leaves(sources, not args.no_gitignore, args.exclude,
+                                include_git=args.git)
+    except FileNotFoundError as exc:
+        eprint("sshcopy: %s: no such file or directory" % exc)
+        return 2
+
+    if not leaves:
+        eprint("sshcopy: nothing to copy (all files ignored or sources empty)")
+        return 1
+
+    root = build_tree(leaves)
+    recompute_selection(root)
+
+    dest_label = ("%s:%s" % (target["host"], target["dest"] or ".")
+                  if target["remote"] else (target["dest"] or "."))
+
+    if args.tui:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            eprint("sshcopy: --tui needs an interactive terminal")
+            return 2
+        header = [
+            "sshcopy  ->  %s" % dest_label,
+            "sources: %s" % ", ".join(sources),
+        ]
+        proceed = run_tui(root, header)
+        if not proceed:
+            eprint("sshcopy: cancelled")
+            return 1
+
+    selected = collect_selected(root)
+    if not selected:
+        eprint("sshcopy: nothing selected to copy")
+        return 1
+
+    total_bytes = sum(n.size for n in selected)
+
+    if args.dry_run:
+        argv_preview = build_transfer_argv_preview(target, build_ssh_opts(args),
+                                                   target["dest"], args.C)
+        print("sshcopy dry-run")
+        print("  destination : %s" % dest_label)
+        print("  files       : %d" % len(selected))
+        print("  total size  : %s" % human(total_bytes))
+        print("  command     : %s" % argv_preview)
+        if args.list:
+            print("  files:")
+            for n in selected:
+                print("    %12s  %s" % (human(n.size), n.arcname))
+        return 0
+
+    if not args.q:
+        eprint("sshcopy: sending %d files (%s) to %s"
+               % (len(selected), human(total_bytes), dest_label))
+
+    ssh_opts = build_ssh_opts(args)
+    return do_transfer(selected, target, ssh_opts, target["dest"], args.C, args.q)
+
+
+def build_transfer_argv_preview(target, ssh_opts, dest, compress):
+    """A shell-ish preview string for --dry-run (does not create dirs)."""
+    if target["remote"]:
+        remote_cmd = build_remote_command(dest, compress)
+        argv = ["ssh"] + ssh_opts + [target["host"], remote_cmd]
+    else:
+        z = "z" if compress else ""
+        argv = ["tar", "-x%spf" % z, "-", "-C", os.path.expanduser(dest) if dest else "."]
+    return "tar -c ... | " + " ".join(shlex.quote(a) for a in argv)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        eprint("\nsshcopy: interrupted")
+        sys.exit(130)
